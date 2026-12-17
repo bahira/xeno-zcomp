@@ -75,8 +75,9 @@ static void xt_norm(const u32 cnt[256], u16 norm[256])
 // Returns the compressed size, or a negative errno-ish code.
 static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
 {
-    u32 cnt[256] = {0};
-    u16 norm[256];
+    u8 *tabs = 0;
+    u32 *cnt;
+    u16 *norm;
     u8 *ts = 0;
     u16 *et = 0;
     struct xt_enc {
@@ -88,6 +89,14 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
     u32 p = 0;
     int s, l, ret = -28; // -ENOSPC
 
+    // cnt/norm on the heap: keeping them on the stack gave a 1688-byte frame.
+    tabs = XT_ALLOC(256 * (sizeof(u32) + sizeof(u16)));
+    if (!tabs)
+        return -12;
+    cnt = (u32 *)tabs;
+    norm = (u16 *)(tabs + 256 * sizeof(u32));
+    memset(cnt, 0, 256 * sizeof(u32));
+
     for (size_t i = 0; i < N; i++)
         cnt[in[i]]++;
     xt_norm(cnt, norm);
@@ -98,11 +107,13 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
             if (norm[s])
                 ns++;
         if (ns == 1) {
-            if (cap < 2)
-                return -28;
+            if (cap < 2) {
+                goto out;
+            }
             out[0] = 0xFF;
             out[1] = in[0];
-            return 2;
+            ret = 2;
+            goto out;
         }
         out[0] = 0x01;
         out[1] = (u8)(ns - 1);
@@ -202,6 +213,7 @@ out:
     XT_FREE(ts);
     XT_FREE(et);
     XT_FREE(e);
+    XT_FREE(tabs);
     return ret;
 }
 
