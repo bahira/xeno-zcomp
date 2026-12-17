@@ -1,0 +1,32 @@
+name: ci
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  userspace-proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run the shared-codec proof (same xt_tans.h as the module)
+        run: |
+          gcc -O3 -Wall -Wextra xt_tans_test.c -o xt_tans_test
+          ./xt_tans_test
+      - name: Build and run the standalone compressor
+        run: |
+          gcc -O3 -march=native -mbmi2 -Wall -Wextra xp_zcomp.c -o xp_zcomp
+          ./xp_zcomp
+
+  kernel-module:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kernel headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential "linux-headers-$(uname -r)" \
+            || sudo apt-get install -y -qq build-essential linux-headers-generic
+      - name: Build the scomp kernel module
+        run: |
+          KDIR=/lib/modules/$(uname -r)/build
+          [ -d "$KDIR" ] || KDIR=$(ls -d /usr/src/linux-headers-*/ | head -1)
+          make module KDIR="$KDIR"
+          ls -l xeno_zcomp_kernel.ko
