@@ -11,9 +11,17 @@ compression needs no `kernel_fpu_begin()` and no preemption disabling.
   11-bit zero-gap tANS-11 engine (8 lanes, `_bzhi_u64`, 8 KiB L1 table, no
   FPU/XMM/YMM state) behind a 4-byte length header with zero padding to a
   multiple of 8.
-- **Kernel module: not implemented.** `zcomp_ops` needs a kernel build tree and
-  module headers, which this machine does not have; nothing here pretends to be
-  the kernel glue.
+- **Kernel module: implemented and compiles** in
+  [`xeno_zcomp_kernel.c`](xeno_zcomp_kernel.c): registers a crypto `scomp`
+  algorithm named `xeno` (the modern zram path, not the old `zcomp_ops`),
+  GPR-only tANS-11 ported to kernel C (kmalloc tables, no FPU state).
+  The codec is [`xt_tans.h`](xt_tans.h), shared with the userspace proof:
+  `gcc -O3 xt_tans_test.c -o xt_tans_test && ./xt_tans_test` → ALL PASS
+  (bit-exact, same ratios as `xp_zcomp`).
+  Built here with `make module` against Ubuntu 6.8 headers →
+  `xeno_zcomp_kernel.ko`. **Not load-tested**: the running WSL kernel (6.18)
+  ships an incomplete headers tree (`include/` only), so this module cannot be
+  built for, or loaded into, that kernel here.
 
 ## Measured on this machine (i7-7660U, 2 cores, WSL Ubuntu, gcc 13.3)
 
@@ -53,13 +61,23 @@ gcc -O3 -march=native -mbmi2 xp_zcomp.c -o xp_zcomp
 
 Exits 0 when every corpus round-trips.
 
-## Plan (kernel side, blocked here)
+## Kernel side
 
-1. Port the codec to kernel C (no libc, no malloc).
-2. Implement the `zcomp_ops` interface (`zcomp_create`, `compress`,
-   `decompress`, `destroy`).
-3. Benchmark against `lzo`, `lz4`, `zstd` and `deflate` on real page workloads.
-4. Upstream as an out-of-tree module first.
+```bash
+make module                       # KDIR=/lib/modules/$(uname -r)/build by default
+sudo modprobe xeno_zcomp
+echo xeno > /sys/block/zram0/comp_algorithm
+```
+
+The module registers `xeno` as an scomp algorithm; zram selects it by name.
+Built here against `linux-headers-6.8.0-155-generic` (gcc 13.3), one
+`-Wframe-larger-than` warning left (1688 B in `xt_comp`).
+
+Still to do (needs a matching kernel to load into):
+
+1. Load test and `dmesg` check.
+2. Benchmark against `lzo`, `lz4`, `zstd` and `deflate` on real page workloads.
+3. Upstream as an out-of-tree module first.
 
 ## License
 
