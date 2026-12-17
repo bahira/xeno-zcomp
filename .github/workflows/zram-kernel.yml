@@ -1,0 +1,44 @@
+name: zram-kernel
+# Full kernel build in CI so nothing runs on the local machine.
+# Produces zram.ko + xeno_zcomp_kernel.ko with the exact vermagic and
+# modversion CRCs of the running WSL2 6.18.58.1 kernel.
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential flex bison bc libssl-dev libelf-dev curl
+      - name: Fetch the exact WSL2 kernel source (6.18.58.1)
+        run: |
+          curl -sSL -o kernel.tgz \
+            https://github.com/microsoft/WSL2-Linux-Kernel/archive/refs/tags/linux-msft-wsl-6.18.58.1.tar.gz
+          mkdir ksrc && tar -xzf kernel.tgz -C ksrc --strip-components=1
+      - name: Configure like the running kernel
+        run: |
+          gunzip -c zram/wsl-6.18.58.1.config.gz > ksrc/.config
+          cd ksrc
+          scripts/config --disable DEBUG_INFO --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES
+          make olddefconfig
+      - name: Apply the XENO zram backend
+        run: sh zram/apply.sh ksrc
+      - name: Build vmlinux + modules (generates Module.symvers)
+        run: make -C ksrc -j4 2>&1 | tail -25
+      - name: Build the scomp module against the same tree
+        run: |
+          make module KDIR=$PWD/ksrc
+          ls -l xeno_zcomp_kernel.ko
+      - name: Collect the loadable artifacts
+        run: |
+          mkdir -p artifacts
+          cp -v ksrc/drivers/block/zram/zram.ko artifacts/ 2>/dev/null || find ksrc/drivers/block/zram -name '*.ko' -exec cp -v {} artifacts/ \;
+          cp -v xeno_zcomp_kernel.ko artifacts/
+          cp -v ksrc/Module.symvers artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-modules-6.18.58.1
+          path: artifacts/
