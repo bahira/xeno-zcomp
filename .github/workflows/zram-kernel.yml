@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential flex bison bc libssl-dev libelf-dev \
-            curl dwarves qemu-system-x86 busybox-static || true
+            curl dwarves qemu-system-x86 busybox-static cpio
           sudo apt-get install -y -qq gcc-13-plugin-dev gcc-plugin-dev 2>/dev/null || true
       - name: Fetch the exact WSL2 kernel source (6.18.58.1)
         run: |
@@ -70,6 +70,8 @@ jobs:
       - name: QEMU boot - real zram round-trip inside a VM of this exact kernel
         run: |
           set -e
+          command -v qemu-system-x86_64
+          command -v cpio
           W=$PWD/vm && mkdir -p $W/root
           cp /bin/busybox $W/root/busybox
           cp ksrc/drivers/block/zram/zram.ko ksrc/mm/zsmalloc.ko $W/root/
@@ -102,13 +104,23 @@ jobs:
           chmod +x $W/root/init
           cd $W/root
           for a in sh mount cat echo dd cut mknod mkdir seq yes head cmp stat poweroff uname; do ln -sf busybox $a; done
-          find . | cpio -o -H newc 2>/dev/null | gzip -9 > $W/initramfs.cpio.gz
+          find . | cpio -o -H newc | gzip -9 > $W/initramfs.cpio.gz
+          ls -l $W/initramfs.cpio.gz
+          [ -s $W/initramfs.cpio.gz ]
           cd $GITHUB_WORKSPACE
+          rc=0
           timeout 600 qemu-system-x86_64 -m 1024 -smp 2 \
             -kernel ksrc/arch/x86/boot/bzImage -initrd $W/initramfs.cpio.gz \
             -append "console=ttyS0 rdinit=/init panic=-1" \
-            -nographic -no-reboot 2>&1 | tee $W/boot.log | grep -E 'QEMU boot|loaded|comp_algorithm|selected|RESULT|mm_stat|done|panic|FAIL' || true
+            -nographic -no-reboot > $W/boot.log 2>&1 || rc=$?
+          echo "qemu exit: $rc"
+          grep -E 'QEMU boot|loaded|comp_algorithm|selected|RESULT|mm_stat|done|panic|FAIL' $W/boot.log || tail -20 $W/boot.log
           grep -q 'RESULT: zram round-trip OK bit-exact' $W/boot.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-boot-log
+          path: vm/boot.log
       - name: Collect the loadable artifacts
         if: always()
         run: |
