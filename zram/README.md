@@ -35,3 +35,25 @@ mkfs.ext4 /dev/zram0 && mount /dev/zram0 /mnt
   build sees the same single codec file as the scomp module and the userspace
   test.
 - The codec is GPR-only, no FPU state, so it is safe in atomic contexts.
+
+## Build-environment fidelity (what loading actually requires)
+
+`insmod` checks more than the vermagic string. Measured on WSL2
+6.18.58.1-microsoft-standard-WSL2:
+
+- vermagic must match exactly: `6.18.58.1-microsoft-standard-WSL2 SMP preempt
+  mod_unload modversions` (ours does).
+- `.gnu.linkonce.this_module` must have the running kernel's
+  `sizeof(struct module)`. Its fields are config-gated, e.g.
+  `CONFIG_DEBUG_INFO_BTF_MODULES` adds one (`include/linux/module.h`), so a
+  config that "only drops debug info" can still produce an unloadable module.
+- Every modversion CRC must match. The official Microsoft `zram.ko`
+  (`/lib/modules/$(uname -r)/kernel/drivers/block/zram/zram.ko`) is the ground
+  truth: `modprobe --dump-modversions` on both files tells you how close you
+  are (68/88 symbols matched in our first faithful-config attempt, with
+  `module_layout` differing, so several structs still had different layouts).
+- The lesson: build from the exact tag, keep the exact config, and compare
+  CRCs against the official `.ko` before claiming the module can load.
+
+`.github/workflows/zram-kernel.yml` does the full build in CI (no local load)
+and gates the `module_layout` CRC against the official value.
