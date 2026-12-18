@@ -72,8 +72,9 @@ jobs:
           set -e
           command -v qemu-system-x86_64
           command -v cpio
-          W=$PWD/vm && mkdir -p $W/root
-          cp /bin/busybox $W/root/busybox
+          W=$PWD/vm && mkdir -p $W/root/bin
+          cp /bin/busybox $W/root/bin/busybox
+          ln -sf bin/busybox $W/root/busybox
           cp ksrc/drivers/block/zram/zram.ko ksrc/mm/zsmalloc.ko $W/root/
           cat > $W/root/init <<'EOF'
           #!/bin/sh
@@ -103,13 +104,13 @@ jobs:
           EOF
           chmod +x $W/root/init
           cd $W/root
-          for a in sh mount cat echo dd cut mknod mkdir seq yes head cmp stat poweroff uname; do ln -sf busybox $a; done
+          for a in sh mount cat echo dd cut mknod mkdir seq yes head cmp stat poweroff uname; do ln -sf busybox bin/$a; done
           find . | cpio -o -H newc | gzip -9 > $W/initramfs.cpio.gz
           ls -l $W/initramfs.cpio.gz
           [ -s $W/initramfs.cpio.gz ]
           cd $GITHUB_WORKSPACE
           rc=0
-          timeout 600 qemu-system-x86_64 -m 1024 -smp 2 \
+          timeout 600 qemu-system-x86_64 -m 1024 -smp 2 -cpu max \
             -kernel ksrc/arch/x86/boot/bzImage -initrd $W/initramfs.cpio.gz \
             -append "console=ttyS0 rdinit=/init panic=-1" \
             -nographic -no-reboot > $W/boot.log 2>&1 || rc=$?
