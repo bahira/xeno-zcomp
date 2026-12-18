@@ -30,6 +30,11 @@ jobs:
           gunzip -c zram/wsl-6.18.58.1.config.gz > /tmp/raw.config
           cp /tmp/raw.config ksrc/.config
           make -C ksrc olddefconfig
+          # No gcc plugins: they can reorder struct fields (RANDSTRUCT); the
+          # running kernel has RANDSTRUCT_NONE and LATENT_ENTROPY off, so
+          # disabling them changes no layout and no codegen.
+          scripts/config --file ksrc/.config --disable GCC_PLUGINS
+          make -C ksrc olddefconfig
           # Hard gate: no semantic drift from the running kernel's config.
           # Excluded, with the reason: toolchain versions and every CC_*
           # symbol (gcc/ld capability probes of the build host, e.g.
@@ -56,12 +61,18 @@ jobs:
         run: |
           make module KDIR=$PWD/ksrc
           ls -l xeno_zcomp_kernel.ko
+      - name: Check the module_layout CRC against the official zram.ko
+        run: |
+          crc=$(modprobe --dump-modversions ksrc/drivers/block/zram/zram.ko | awk '$2=="module_layout"{print $1}')
+          echo "ours=$crc  official=0x173c7815"
+          [ "$crc" = "0x173c7815" ] || { echo "CRC MISMATCH - the module would not load" >&2; exit 1; }
       - name: Collect the loadable artifacts
+        if: always()
         run: |
           mkdir -p artifacts
           cp -v ksrc/drivers/block/zram/zram.ko artifacts/ 2>/dev/null || find ksrc/drivers/block/zram -name '*.ko' -exec cp -v {} artifacts/ \;
-          cp -v xeno_zcomp_kernel.ko artifacts/
-          cp -v ksrc/Module.symvers artifacts/
+          cp -v xeno_zcomp_kernel.ko artifacts/ 2>/dev/null || true
+          cp -v ksrc/Module.symvers ksrc/.config artifacts/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
           name: kernel-modules-6.18.58.1
