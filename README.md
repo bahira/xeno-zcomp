@@ -19,9 +19,24 @@ compression needs no `kernel_fpu_begin()` and no preemption disabling.
   `gcc -O3 xt_tans_test.c -o xt_tans_test && ./xt_tans_test` → ALL PASS
   (bit-exact, same ratios as `xp_zcomp`).
   Built here with `make module` against Ubuntu 6.8 headers →
-  `xeno_zcomp_kernel.ko`. **Not load-tested**: the running WSL kernel (6.18)
-  ships an incomplete headers tree (`include/` only), so this module cannot be
-  built for, or loaded into, that kernel here.
+  `xeno_zcomp_kernel.ko`. **Not load-tested into the running WSL kernel**: its
+  modversion CRCs cannot be reproduced off Microsoft's build farm (the official
+  `zram.ko`'s `module_layout` is `0x173c7815`, ours differs). Instead the
+  kernel is booted in QEMU with this backend compiled in - zram + zsmalloc
+  builtin - and a real device round-trip is asserted:
+
+  ```
+  comp_algorithm: [lzo-rle] lzo xeno
+  selected: lzo-rle lzo [xeno]
+  RESULT: zram round-trip OK bit-exact (786432 bytes)
+  mm_stat:   786432   388394   393216        0   393216       64        0       64       64
+  ```
+
+  (49.4% on a mixed text+zeros+urandom workload - the urandom third is
+  incompressible, so this is a floor, not a champion ratio.) Reproduced by
+  `.github/workflows/zram-kernel.yml`, which builds the exact 6.18.58.1 tree in
+  CI and boots it; see [`zram/README.md`](zram/README.md) for what loading
+  really requires.
 
 ## Measured on this machine (i7-7660U, 2 cores, WSL Ubuntu, gcc 13.3)
 
