@@ -31,9 +31,12 @@ jobs:
           cp /tmp/raw.config ksrc/.config
           make -C ksrc olddefconfig
           # Hard gate: no semantic drift from the running kernel's config.
+          # Excluded: toolchain versions and compiler-capability probes
+          # (CC_HAS_*/GCC_ASM_GOTO_*): they reflect the build host's gcc, not a
+          # kernel feature, and they change no struct layout.
           normalize() {
             sed -E 's/^# (CONFIG_[A-Z0-9_]+) is not set/\1=n/' "$1" | grep -E '^CONFIG_' \
-              | grep -vE 'CC_VERSION|GCC_VERSION|AS_VERSION|LD_VERSION|CLANG_VERSION|RUSTC_VERSION|BINDGEN_VERSION' \
+              | grep -vE 'CC_VERSION|GCC_VERSION|AS_VERSION|LD_VERSION|CLANG_VERSION|RUSTC_VERSION|BINDGEN_VERSION|CC_HAS_|GCC_ASM_GOTO' \
               | sort
           }
           normalize /tmp/raw.config > /tmp/want.txt
