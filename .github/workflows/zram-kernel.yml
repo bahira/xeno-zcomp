@@ -2,6 +2,11 @@ name: zram-kernel
 # Full kernel build in CI so nothing runs on the local machine.
 # Produces zram.ko + xeno_zcomp_kernel.ko with the exact vermagic and
 # modversion CRCs of the running WSL2 6.18.58.1 kernel.
+#
+# IMPORTANT: the config must stay byte-identical to /proc/config.gz of the
+# running kernel (except pure toolchain lines). In particular
+# CONFIG_DEBUG_INFO_BTF_MODULES gates a field of `struct module`, so
+# disabling it makes insmod fail with "this_module section size must match".
 on: workflow_dispatch
 jobs:
   build:
@@ -9,21 +14,32 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
-      - name: Dependencies
+      - name: Dependencies (incl. pahole for BTF, gcc plugin headers)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential flex bison bc libssl-dev libelf-dev curl
+          sudo apt-get install -y -qq build-essential flex bison bc libssl-dev libelf-dev \
+            curl dwarves gcc-plugin-dev || sudo apt-get install -y -qq build-essential \
+            flex bison bc libssl-dev libelf-dev curl dwarves
       - name: Fetch the exact WSL2 kernel source (6.18.58.1)
         run: |
           curl -sSL -o kernel.tgz \
             https://github.com/microsoft/WSL2-Linux-Kernel/archive/refs/tags/linux-msft-wsl-6.18.58.1.tar.gz
           mkdir ksrc && tar -xzf kernel.tgz -C ksrc --strip-components=1
-      - name: Configure like the running kernel
+      - name: Configure exactly like the running kernel
         run: |
-          gunzip -c zram/wsl-6.18.58.1.config.gz > ksrc/.config
-          cd ksrc
-          scripts/config --disable DEBUG_INFO --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES
-          make olddefconfig
+          gunzip -c zram/wsl-6.18.58.1.config.gz > /tmp/raw.config
+          cp /tmp/raw.config ksrc/.config
+          make -C ksrc olddefconfig
+          # Hard gate: no semantic drift from the running kernel's config.
+          normalize() {
+            sed -E 's/^# (CONFIG_[A-Z0-9_]+) is not set/\1=n/' "$1" | grep -E '^CONFIG_' \
+              | grep -vE 'CC_VERSION|GCC_VERSION|AS_VERSION|LD_VERSION|CLANG_VERSION|RUSTC_VERSION|BINDGEN_VERSION' \
+              | sort
+          }
+          normalize /tmp/raw.config > /tmp/want.txt
+          normalize ksrc/.config > /tmp/have.txt
+          echo "== config drift (must be empty) =="
+          diff /tmp/want.txt /tmp/have.txt || { echo "CONFIG DRIFT - refusing to build an incompatible module" >&2; exit 1; }
       - name: Apply the XENO zram backend
         run: sh zram/apply.sh ksrc
       - name: Build vmlinux + modules (generates Module.symvers)
