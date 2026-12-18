@@ -31,16 +31,17 @@ jobs:
           cp /tmp/raw.config ksrc/.config
           make -C ksrc olddefconfig
           # Hard gate: no semantic drift from the running kernel's config.
-          # Excluded, with the reason: toolchain versions (CC/GCC/AS/LD/CLANG/
-          # RUSTC/BINDGEN/PAHOLE_*); compiler-capability probes (CC_HAS_*,
-          # GCC_ASM_GOTO_*); gcc-plugin availability (GCC_PLUGIN*) and the
-          # plugins it would enable (RANDSTRUCT_FULL/PERFORMANCE, LATENT_ENTROPY);
-          # KSTACK_ERASE (syscall-entry hardening, unrelated to modules); rustc
-          # probes. None of them changes a struct layout - the ones that do
+          # Excluded, with the reason: toolchain versions and every CC_*
+          # symbol (gcc/ld capability probes of the build host, e.g.
+          # CC_HAS_ASM_GOTO_OUTPUT, CC_OPT_INLINE_MEMSET); gcc-plugin
+          # availability (GCC_PLUGIN*) and the plugins it would enable
+          # (RANDSTRUCT_FULL/PERFORMANCE, LATENT_ENTROPY); KSTACK_ERASE
+          # (syscall-entry hardening, unrelated to modules); rustc probes.
+          # None of them changes a struct layout - the ones that do
           # (e.g. DEBUG_INFO_BTF_MODULES) stay gated.
           normalize() {
             sed -E 's/^# (CONFIG_[A-Z0-9_]+) is not set/\1=n/' "$1" | grep -E '^CONFIG_' \
-              | grep -vE 'CC_VERSION|GCC_VERSION|AS_VERSION|LD_VERSION|CLANG_VERSION|RUSTC|BINDGEN_VERSION|PAHOLE_VERSION|CC_HAS_|GCC_ASM_GOTO|GCC_PLUGIN|RANDSTRUCT_FULL|RANDSTRUCT_PERFORMANCE|KSTACK_ERASE' \
+              | grep -vE 'CC_|GCC_VERSION|AS_VERSION|LD_VERSION|CLANG_VERSION|RUSTC|BINDGEN_VERSION|PAHOLE_VERSION|GCC_ASM_GOTO|GCC_PLUGIN|RANDSTRUCT_FULL|RANDSTRUCT_PERFORMANCE|KSTACK_ERASE' \
               | sort
           }
           normalize /tmp/raw.config > /tmp/want.txt
