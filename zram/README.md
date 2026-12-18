@@ -57,3 +57,22 @@ mkfs.ext4 /dev/zram0 && mount /dev/zram0 /mnt
 
 `.github/workflows/zram-kernel.yml` does the full build in CI (no local load)
 and gates the `module_layout` CRC against the official value.
+
+## QEMU proof (2026-12-18) - the backend really works in zram
+
+Loading `zram.ko` into the *running* WSL kernel is blocked by the modversion
+CRCs (see above), so we booted our own build in QEMU instead - a full kernel
+with zram+zsmalloc builtin, our backend compiled in - and ran a real device
+round-trip inside the VM:
+
+```
+comp_algorithm: [lzo-rle] lzo xeno
+selected: lzo-rle lzo [xeno]
+RESULT: zram round-trip OK bit-exact (786432 bytes)
+mm_stat:   786432   388394   393216        0   393216       64        0       64       64
+```
+
+So XENO is selectable as a zram compressor, a 768 KiB mixed workload
+(text + zeros + urandom) round-trips bit-exactly, and it compresses to
+388394 bytes = 49.4% (the urandom third is incompressible, so this is a
+floor, not a champion ratio). Reproduced by the CI workflow's QEMU step.

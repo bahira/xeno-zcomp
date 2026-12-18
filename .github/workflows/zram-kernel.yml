@@ -78,6 +78,7 @@ jobs:
           cp ksrc/drivers/block/zram/zram.ko ksrc/mm/zsmalloc.ko $W/root/
           cat > $W/root/init <<'EOF'
           #!/bin/sh
+          mkdir -p /proc /sys /dev /tmp
           mount -t proc none /proc; mount -t sysfs none /sys; mount -t devtmpfs none /dev
           echo "=== QEMU boot: $(uname -r) ==="
           insmod /zsmalloc.ko && echo "zsmalloc: loaded"
