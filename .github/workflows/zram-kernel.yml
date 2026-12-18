@@ -33,9 +33,8 @@ jobs:
           # No gcc plugins: they can reorder struct fields (RANDSTRUCT); the
           # running kernel has RANDSTRUCT_NONE and LATENT_ENTROPY off, so
           # disabling them changes no layout and no codegen.
-          scripts/config --file ksrc/.config --disable GCC_PLUGINS
-          make -C ksrc olddefconfig
-          # Hard gate: no semantic drift from the running kernel's config.
+          ksrc/scripts/config --file ksrc/.config --disable GCC_PLUGINS
+          make -C ksrc olddefconfig          # Hard gate: no semantic drift from the running kernel's config.
           # Excluded, with the reason: toolchain versions and every CC_*
           # symbol (gcc/ld capability probes of the build host, e.g.
           # CC_HAS_ASM_GOTO_OUTPUT, CC_OPT_INLINE_MEMSET); gcc-plugin
