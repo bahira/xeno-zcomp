@@ -1,0 +1,6 @@
+{
+  "allow_license_refs": [
+    "zram/backend_xeno.c",
+    "zram/backend_xeno.h"
+  ]
+}
