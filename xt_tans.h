@@ -5,22 +5,46 @@
 // The includer provides:
 //   - u8, u16, u32, u64 integer types
 //   - memcpy, memset
-//   - XT_ALLOC(size) and XT_FREE(ptr)
+//   - Either #define XT_NO_ALLOC (for xt_comp_ws / xt_decomp_ws only, 0 allocs)
+//     or XT_ALLOC(size) and XT_FREE(ptr) (also enables xt_comp / xt_decomp).
 //
-// Kernel:   #define XT_ALLOC(sz) kmalloc((sz), GFP_KERNEL)
-//           #define XT_FREE(p) kfree(p)
+// Kernel (zram): #define XT_NO_ALLOC (preallocate struct xt_ws in create_ctx)
+// Kernel (scomp): #define XT_ALLOC(sz) kmalloc((sz), GFP_KERNEL)
+//                 #define XT_FREE(p) kfree(p)
 // Userspace: #define XT_ALLOC(sz) malloc(sz)
 //            #define XT_FREE(p) free(p)
 #ifndef XT_TANS_H
 #define XT_TANS_H
 
-#ifndef XT_ALLOC
-#error "define XT_ALLOC/XT_FREE before including xt_tans.h"
+#if !defined(XT_NO_ALLOC) && (!defined(XT_ALLOC) || !defined(XT_FREE))
+#error "define XT_NO_ALLOC or XT_ALLOC/XT_FREE before including xt_tans.h"
 #endif
 
 #define XT_LOG 11
 #define XT_L   (1u << XT_LOG)
 #define XT_SP  ((XT_L >> 1) + (XT_L >> 3) + 3)
+
+struct xt_enc_tbl {
+    u32 ss[256], nsub[256];
+    int dNb[256], dFS[256];
+};
+
+/* Reusable preallocated workspace: 11776 B, zero per-page allocations. */
+struct xt_ws {
+    u8 ts[XT_L];
+    union {
+        struct {
+            u32 cnt[256];
+            u16 norm[256];
+            u16 et[XT_L];
+            struct xt_enc_tbl enc;
+        } c;
+        struct {
+            u32 tbl[XT_L];
+            u32 nsub[256];
+        } d;
+    } u;
+};
 
 static inline u32 xt_bitlen32(u32 v) { return 32 - __builtin_clz(v); }
 
@@ -72,25 +96,22 @@ static void xt_norm(const u32 cnt[256], u16 norm[256])
 }
 
 // N must be a multiple of 8 (the 8-lane tail is not coded).
+// Caller provides preallocated struct xt_ws (zero heap/kmalloc calls).
 // Returns the compressed size, or a negative errno-ish code.
-static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
+static int xt_comp_ws(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc, struct xt_ws *ws)
 {
-    u8 *tabs = 0;
     u32 *cnt;
     u16 *norm;
-    u8 *ts = 0;
-    u16 *et = 0;
-    struct xt_enc {
-        u32 ss[256], nsub[256];
-        int dNb[256], dFS[256];
-    } *e = 0;
+    u8 *ts;
+    u16 *et;
+    struct xt_enc_tbl *e;
     size_t hp, ln, ts_o = 0, need, out_limit;
     u32 tot = 0;
     u32 p = 0;
     u16 ns = 0;
-    int s, l, ret = -28; // -ENOSPC
+    int s, l;
 
-    if (!in || !out || (N % 8) != 0 || (N > 0 && !sc))
+    if (!in || !out || !ws || (N % 8) != 0 || (N > 0 && !sc))
         return -22; // -EINVAL
     if (cap < 2)
         return -28; // -ENOSPC
@@ -100,13 +121,9 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
         return 2;
     }
 
-    // cnt/norm on the heap: keeping them on the stack gave a 1688-byte frame.
-    tabs = XT_ALLOC(256 * (sizeof(u32) + sizeof(u16)));
-    if (!tabs)
-        return -12;
-    cnt = (u32 *)tabs;
-    norm = (u16 *)(tabs + 256 * sizeof(u32));
-    memset(cnt, 0, 256 * sizeof(u32));
+    cnt = ws->u.c.cnt;
+    norm = ws->u.c.norm;
+    memset(cnt, 0, sizeof(ws->u.c.cnt));
 
     for (size_t i = 0; i < N; i++)
         cnt[in[i]]++;
@@ -118,8 +135,7 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
     if (ns == 1) {
         out[0] = 0xFF;
         out[1] = in[0];
-        ret = 2;
-        goto out;
+        return 2;
     }
 
     hp = 2 + (size_t)ns * 3;
@@ -128,23 +144,16 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
     // (8 lanes => ln * 11 + 8), plus 48-byte lane headers/lengths and 16-byte slack.
     if (hp > (size_t)-1 - (16 + 48 + 16) ||
         ln > ((size_t)-1 - (hp + 16 + 48 + 16)) / 11) {
-        ret = -28;
-        goto out;
+        return -28;
     }
     need = hp + 16 + 48 + (ln * 11) + 16;
-    if (need > cap) {
-        ret = -28;
-        goto out;
-    }
+    if (need > cap)
+        return -28;
 
-    ts = XT_ALLOC(XT_L);
-    et = XT_ALLOC(XT_L * sizeof(u16));
-    e = XT_ALLOC(sizeof *e);
-    if (!ts || !et || !e) {
-        ret = -12; // -ENOMEM
-        goto out;
-    }
-    memset(e, 0, sizeof *e);
+    ts = ws->ts;
+    et = ws->u.c.et;
+    e = &ws->u.c.enc;
+    memset(e, 0, sizeof(*e));
 
     for (s = 0; s < 256; s++)
         for (u16 k = 0; k < norm[s]; k++) {
@@ -207,10 +216,8 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
                 u16 hv;
                 size_t lane_bytes = (size_t)rp + (bc > 0 ? 1u : 0u);
 
-                if (lane_bytes > out_limit - ts_o) {
-                    ret = -28;
-                    goto out;
-                }
+                if (lane_bytes > out_limit - ts_o)
+                    return -28;
                 if (bc > 0) {
                     so[ts_o + sl++] = (u8)((bb << (8 - bc)) & 0xFF);
                     ibp = (u32)(8 - bc);
@@ -226,19 +233,34 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
         }
         memset(so + ts_o, 0, 16);
     }
-    if (hp + 48 + ts_o > 0x7FFFFFFFu) {
-        ret = -28;
-        goto out;
-    }
-    ret = (int)(hp + 48 + ts_o);
+    if (hp + 48 + ts_o > 0x7FFFFFFFu)
+        return -28;
+    return (int)(hp + 48 + ts_o);
+}
 
-out:
-    XT_FREE(ts);
-    XT_FREE(et);
-    XT_FREE(e);
-    XT_FREE(tabs);
+#ifndef XT_NO_ALLOC
+static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
+{
+    struct xt_ws *ws;
+    int ret;
+
+    if (!in || !out || (N % 8) != 0 || (N > 0 && !sc))
+        return -22;
+    if (cap < 2)
+        return -28;
+    if (N == 0) {
+        out[0] = 0xFF;
+        out[1] = 0;
+        return 2;
+    }
+    ws = XT_ALLOC(sizeof *ws);
+    if (!ws)
+        return -12;
+    ret = xt_comp_ws(in, N, out, cap, sc, ws);
+    XT_FREE(ws);
     return ret;
 }
+#endif
 
 static inline u64 xt_load8_bounded(const u8 *p, const u8 *end)
 {
@@ -255,23 +277,25 @@ static inline u64 xt_load8_bounded(const u8 *p, const u8 *end)
 }
 
 // Bounds-checked tANS-11 decoder. in_len is the byte length of the compressed
-// stream (excluding any caller-provided trailing slack). Returns 0 or negative errno.
-static int xt_decomp(const u8 *in, size_t in_len, size_t N, u8 *out)
+// stream (excluding any caller-provided trailing slack).
+// Caller provides preallocated struct xt_ws (zero heap/kmalloc calls).
+// Returns 0 or negative errno.
+static int xt_decomp_ws(const u8 *in, size_t in_len, size_t N, u8 *out, struct xt_ws *ws)
 {
     u16 norm[256] = {0};
     u8 seen[256] = {0};
     u16 ns;
     u32 norm_sum = 0;
     size_t pos = 2, rem, used = 0;
-    u8 *ts = 0;
-    u32 *tbl = 0, *nsub = 0;
+    u8 *ts;
+    u32 *tbl, *nsub;
     u32 p = 0;
     const u8 *hdrb, *lenb, *cur, *ptrs[8], *ends[8];
     u32 st[8], bp[8];
     size_t ln, step = 0;
-    int s, l, ret = -22; // -EINVAL
+    int s, l;
 
-    if (!in || !out || (N % 8) != 0 || in_len < 2)
+    if (!in || !out || !ws || (N % 8) != 0 || in_len < 2)
         return -22;
     if (in[0] == 0xFF) {
         if (N > 0)
@@ -320,13 +344,9 @@ static int xt_decomp(const u8 *in, size_t in_len, size_t N, u8 *out)
         bp[l] = (hv >> 11) & 7;
     }
 
-    ts = XT_ALLOC(XT_L);
-    tbl = XT_ALLOC(XT_L * sizeof(u32));
-    nsub = XT_ALLOC(256 * sizeof(u32));
-    if (!ts || !tbl || !nsub) {
-        ret = -12;
-        goto out;
-    }
+    ts = ws->ts;
+    tbl = ws->u.d.tbl;
+    nsub = ws->u.d.nsub;
 
     for (s = 0; s < 256; s++)
         for (u16 k = 0; k < norm[s]; k++) {
@@ -375,17 +395,17 @@ static int xt_decomp(const u8 *in, size_t in_len, size_t N, u8 *out)
         for (l = 0; l < 8; l++) {
             u32 adv = bp[l] >> 3;
             if ((size_t)adv > (size_t)(ends[l] - ptrs[l]))
-                goto out;
+                return -22;
             ptrs[l] += adv;
             bp[l] &= 7;
         }
         step += 5;
     }
     if (step < ln) {
-        u64 ws[8];
+        u64 ws8[8];
 
         for (l = 0; l < 8; l++)
-            ws[l] = xt_load8_bounded(ptrs[l], ends[l]);
+            ws8[l] = xt_load8_bounded(ptrs[l], ends[l]);
         while (step < ln) {
             u64 pk = 0;
 
@@ -394,7 +414,7 @@ static int xt_decomp(const u8 *in, size_t in_len, size_t N, u8 *out)
                 u32 nb = (e >> 16) & 0xF;
 
                 pk |= ((u64)(u8)e) << (l * 8);
-                st[l] = (e >> 20) + (u32)xt_bzhi(ws[l] >> bp[l], nb);
+                st[l] = (e >> 20) + (u32)xt_bzhi(ws8[l] >> bp[l], nb);
                 bp[l] += nb;
             }
             memcpy(out + step * 8, &pk, 8);
@@ -403,22 +423,42 @@ static int xt_decomp(const u8 *in, size_t in_len, size_t N, u8 *out)
         for (l = 0; l < 8; l++) {
             u32 adv = bp[l] >> 3;
             if ((size_t)adv > (size_t)(ends[l] - ptrs[l]))
-                goto out;
+                return -22;
             ptrs[l] += adv;
             bp[l] &= 7;
         }
     }
     for (l = 0; l < 8; l++) {
         if (ptrs[l] > ends[l] || (ptrs[l] == ends[l] && bp[l] > 0))
-            goto out;
+            return -22;
     }
-    ret = 0;
+    return 0;
+}
 
-out:
-    XT_FREE(ts);
-    XT_FREE(tbl);
-    XT_FREE(nsub);
+#ifndef XT_NO_ALLOC
+static int xt_decomp(const u8 *in, size_t in_len, size_t N, u8 *out)
+{
+    struct xt_ws *ws;
+    int ret;
+
+    if (!in || !out || (N % 8) != 0 || in_len < 2)
+        return -22;
+    if (in[0] == 0xFF) {
+        if (N > 0)
+            memset(out, in[1], N);
+        return 0;
+    }
+    if (in[0] != 0x01)
+        return -22;
+    if (N == 0)
+        return 0;
+    ws = XT_ALLOC(sizeof *ws);
+    if (!ws)
+        return -12;
+    ret = xt_decomp_ws(in, in_len, N, out, ws);
+    XT_FREE(ws);
     return ret;
 }
+#endif
 
 #endif // XT_TANS_H

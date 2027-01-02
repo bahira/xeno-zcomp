@@ -23,37 +23,45 @@
 #include "zcomp.h"
 #include "backend_xeno.h"
 
-#define XT_ALLOC(sz) kmalloc((sz), GFP_KERNEL)
-#define XT_FREE(p)   kfree(p)
+#define XT_NO_ALLOC
 #include "xt_tans.h"
 
 #define XENO_HDR 4
 
 struct xeno_ctx {
-	u8 *pad;	/* decompress: compressed stream + 8 zero bytes of slack */
-	u8 *out;	/* decompress: padded output, then copied to the page */
-	u8 *sc;		/* compress: xt_comp scratch */
+	u8 *pad;		/* decompress: compressed stream + 8 zero bytes of slack */
+	u8 *out;		/* decompress: padded output, then copied to the page */
+	u8 *sc;			/* compress: xt_comp_ws scratch */
+	struct xt_ws *ws;	/* reusable tANS-11 workspace (0 per-page kmalloc) */
 };
 
 static int xeno_setup_params(struct zcomp_params *params)
 {
+	(void)params;
 	return 0;
 }
 
 static void xeno_release_params(struct zcomp_params *params)
 {
+	(void)params;
 }
 
 static int xeno_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 {
-	struct xeno_ctx *xc = kzalloc(sizeof(*xc), GFP_KERNEL);
+	struct xeno_ctx *xc;
 
+	(void)params;
+	if (!ctx)
+		return -EINVAL;
+	xc = kzalloc(sizeof(*xc), GFP_KERNEL);
 	if (!xc)
 		return -ENOMEM;
 	xc->pad = kzalloc(PAGE_SIZE + 16, GFP_KERNEL);
 	xc->out = kzalloc(PAGE_SIZE + 16, GFP_KERNEL);
 	xc->sc = kzalloc(PAGE_SIZE + PAGE_SIZE / 4 + 64, GFP_KERNEL);
-	if (!xc->pad || !xc->out || !xc->sc) {
+	xc->ws = kzalloc(sizeof(*xc->ws), GFP_KERNEL);
+	if (!xc->pad || !xc->out || !xc->sc || !xc->ws) {
+		kfree(xc->ws);
 		kfree(xc->pad);
 		kfree(xc->out);
 		kfree(xc->sc);
@@ -66,30 +74,39 @@ static int xeno_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 
 static void xeno_destroy(struct zcomp_ctx *ctx)
 {
-	struct xeno_ctx *xc = ctx->context;
+	struct xeno_ctx *xc;
 
-	if (!xc)
+	if (!ctx || !ctx->context)
 		return;
+	xc = ctx->context;
+	kfree(xc->ws);
 	kfree(xc->pad);
 	kfree(xc->out);
 	kfree(xc->sc);
 	kfree(xc);
+	ctx->context = NULL;
 }
 
 static int xeno_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 			 struct zcomp_req *req)
 {
-	struct xeno_ctx *xc = ctx->context;
-	u32 n = (u32)req->src_len;
+	struct xeno_ctx *xc;
+	u32 n;
 	int ret;
 
+	(void)params;
+	if (!ctx || !ctx->context || !req || !req->dst ||
+	    (req->src_len > 0 && !req->src))
+		return -EINVAL;
+	xc = ctx->context;
 	if (req->src_len > PAGE_SIZE || req->src_len % 8)
 		return -EINVAL;
 	if (req->dst_len < XENO_HDR + 1)
 		return -ENOSPC;
+	n = (u32)req->src_len;
 	memcpy(req->dst, &n, XENO_HDR);
-	ret = xt_comp(req->src, req->src_len, req->dst + XENO_HDR,
-		      req->dst_len - XENO_HDR, xc->sc);
+	ret = xt_comp_ws(req->src, req->src_len, req->dst + XENO_HDR,
+			 req->dst_len - XENO_HDR, xc->sc, xc->ws);
 	if (ret < 0)
 		return -ENOSPC;	/* zram then stores the page uncompressed */
 	req->dst_len = XENO_HDR + (size_t)ret;
@@ -99,10 +116,15 @@ static int xeno_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 static int xeno_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 			   struct zcomp_req *req)
 {
-	struct xeno_ctx *xc = ctx->context;
+	struct xeno_ctx *xc;
 	size_t clen, pad;
 	u32 n;
 
+	(void)params;
+	if (!ctx || !ctx->context || !req || !req->src ||
+	    (req->dst_len > 0 && !req->dst))
+		return -EINVAL;
+	xc = ctx->context;
 	if (req->src_len < XENO_HDR || req->src_len > PAGE_SIZE + 16)
 		return -EINVAL;
 	memcpy(&n, req->src, XENO_HDR);
@@ -114,9 +136,10 @@ static int xeno_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 	pad = ((size_t)n + 7) & ~(size_t)7;
 	memcpy(xc->pad, req->src + XENO_HDR, clen);
 	memset(xc->pad + clen, 0, 8);
-	if (xt_decomp(xc->pad, clen, pad, xc->out) != 0)
+	if (xt_decomp_ws(xc->pad, clen, pad, xc->out, xc->ws) != 0)
 		return -EINVAL;
-	memcpy(req->dst, xc->out, n);
+	if (n > 0)
+		memcpy(req->dst, xc->out, n);
 	req->dst_len = n;
 	return 0;
 }

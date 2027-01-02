@@ -12,6 +12,10 @@ jobs:
           /tmp/xt_tans_test
           gcc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer xt_tans_test.c -o /tmp/xt_tans_test_san
           /tmp/xt_tans_test_san
+      - name: Build and run zram/backend_xeno.c zero-alloc mock harness (C99 + ASan/UBSan)
+        run: |
+          gcc -std=c99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I zram/mock_inc -I zram -I . zram/backend_xeno.c zram/test_backend_xeno_mock.c -o /tmp/test_backend_xeno_mock
+          /tmp/test_backend_xeno_mock
       - name: Build and run the standalone compressor
         run: |
           gcc -O3 -march=native -mbmi2 -Wall -Wextra xp_zcomp.c -o /tmp/xp_zcomp
