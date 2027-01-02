@@ -45,7 +45,8 @@ static int xeno_compress(struct crypto_scomp *tfm, const u8 *src,
         kfree(sc);
         return -ENOMEM;
     }
-    memcpy(tmp, src, slen);
+    if (slen)
+        memcpy(tmp, src, slen);
     if (pad > slen)
         memset(tmp + slen, 0, pad - slen);
     ret = xt_comp(tmp, pad, dst + 4, *dlen - 4, sc);
@@ -62,7 +63,7 @@ static int xeno_decompress(struct crypto_scomp *tfm, const u8 *src,
                            void *ctx)
 {
     u32 n;
-    size_t pad;
+    size_t pad, clen;
     u8 *tmp;
     int ret;
 
@@ -72,23 +73,25 @@ static int xeno_decompress(struct crypto_scomp *tfm, const u8 *src,
     if (n > *dlen)
         return -EINVAL;
     pad = ((size_t)n + 7) & ~(size_t)7;
+    clen = (size_t)(slen - 4);
 
     // The tANS tail reads 8-byte words: give it 8 zero bytes of slack.
     tmp = kmalloc((size_t)slen + 8, GFP_KERNEL);
     if (!tmp)
         return -ENOMEM;
-    memcpy(tmp, src + 4, slen - 4);
-    memset(tmp + slen - 4, 0, 8);
+    if (clen)
+        memcpy(tmp, src + 4, clen);
+    memset(tmp + clen, 0, 8);
 
     if (pad == n) {
-        ret = xt_decomp(tmp, pad, dst);
+        ret = xt_decomp(tmp, clen, pad, dst);
     } else {
         u8 *o2 = kmalloc(pad, GFP_KERNEL);
         if (!o2) {
             kfree(tmp);
             return -ENOMEM;
         }
-        ret = xt_decomp(tmp, pad, o2);
+        ret = xt_decomp(tmp, clen, pad, o2);
         if (ret == 0)
             memcpy(dst, o2, n);
         kfree(o2);

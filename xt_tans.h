@@ -84,10 +84,21 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
         u32 ss[256], nsub[256];
         int dNb[256], dFS[256];
     } *e = 0;
-    size_t hp, ln, ts_o = 0, need;
+    size_t hp, ln, ts_o = 0, need, out_limit;
     u32 tot = 0;
     u32 p = 0;
+    u16 ns = 0;
     int s, l, ret = -28; // -ENOSPC
+
+    if (!in || !out || (N % 8) != 0 || (N > 0 && !sc))
+        return -22; // -EINVAL
+    if (cap < 2)
+        return -28; // -ENOSPC
+    if (N == 0) {
+        out[0] = 0xFF;
+        out[1] = 0;
+        return 2;
+    }
 
     // cnt/norm on the heap: keeping them on the stack gave a 1688-byte frame.
     tabs = XT_ALLOC(256 * (sizeof(u32) + sizeof(u16)));
@@ -101,22 +112,29 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
         cnt[in[i]]++;
     xt_norm(cnt, norm);
 
-    {
-        u16 ns = 0;
-        for (s = 0; s < 256; s++)
-            if (norm[s])
-                ns++;
-        if (ns == 1) {
-            if (cap < 2) {
-                goto out;
-            }
-            out[0] = 0xFF;
-            out[1] = in[0];
-            ret = 2;
-            goto out;
-        }
-        out[0] = 0x01;
-        out[1] = (u8)(ns - 1);
+    for (s = 0; s < 256; s++)
+        if (norm[s])
+            ns++;
+    if (ns == 1) {
+        out[0] = 0xFF;
+        out[1] = in[0];
+        ret = 2;
+        goto out;
+    }
+
+    hp = 2 + (size_t)ns * 3;
+    ln = N / 8;
+    // Upper bound per lane is ceil(ln * 11 / 8) <= ln * 11 / 8 + 1 bytes
+    // (8 lanes => ln * 11 + 8), plus 48-byte lane headers/lengths and 16-byte slack.
+    if (hp > (size_t)-1 - (16 + 48 + 16) ||
+        ln > ((size_t)-1 - (hp + 16 + 48 + 16)) / 11) {
+        ret = -28;
+        goto out;
+    }
+    need = hp + 16 + 48 + (ln * 11) + 16;
+    if (need > cap) {
+        ret = -28;
+        goto out;
     }
 
     ts = XT_ALLOC(XT_L);
@@ -152,6 +170,8 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
         e->dFS[s] = (int)e->ss[s] - (int)f;
     }
 
+    out[0] = 0x01;
+    out[1] = (u8)(ns - 1);
     hp = 2;
     for (s = 0; s < 256; s++)
         if (norm[s]) {
@@ -160,13 +180,7 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
             out[hp++] = (u8)(norm[s] >> 8);
         }
 
-    ln = N / 8;
-    need = hp + 16 + 48 + ((ln * 8 * 11 + 7) / 8) + 16;
-    if (need > cap) {
-        ret = -28;
-        goto out;
-    }
-
+    out_limit = cap - hp - 48 - 16;
     {
         u8 *hdrb = out + hp, *lenb = out + hp + 16, *so = out + hp + 48;
 
@@ -175,8 +189,8 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
             u64 bb = 0;
             int bc = 0;
 
-            for (int step = (int)ln - 1; step >= 0; step--) {
-                u8 sym = in[(size_t)step * 8 + l];
+            for (size_t step = ln; step-- > 0;) {
+                u8 sym = in[step * 8 + (size_t)l];
                 u32 nb = (u32)(((int)st + e->dNb[sym]) >> 16);
 
                 bb = (bb << nb) | (st & ((1u << nb) - 1u));
@@ -191,12 +205,17 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
             {
                 u32 ibp = 0, sl = 0, lv;
                 u16 hv;
+                size_t lane_bytes = (size_t)rp + (bc > 0 ? 1u : 0u);
 
+                if (lane_bytes > out_limit - ts_o) {
+                    ret = -28;
+                    goto out;
+                }
                 if (bc > 0) {
                     so[ts_o + sl++] = (u8)((bb << (8 - bc)) & 0xFF);
                     ibp = (u32)(8 - bc);
                 }
-                for (int k = (int)rp - 1; k >= 0; k--)
+                for (u32 k = rp; k-- > 0;)
                     so[ts_o + sl++] = sc[k];
                 hv = (u16)(((st - XT_L) & 0x7FF) | ((ibp & 7u) << 11));
                 lv = sl;
@@ -206,6 +225,10 @@ static int xt_comp(const u8 *in, size_t N, u8 *out, size_t cap, u8 *sc)
             }
         }
         memset(so + ts_o, 0, 16);
+    }
+    if (hp + 48 + ts_o > 0x7FFFFFFFu) {
+        ret = -28;
+        goto out;
     }
     ret = (int)(hp + 48 + ts_o);
 
@@ -217,30 +240,84 @@ out:
     return ret;
 }
 
-// The input must have at least 8 readable zero bytes after the stream
-// (the tail reads 8-byte words per lane).
-static int xt_decomp(const u8 *in, size_t N, u8 *out)
+static inline u64 xt_load8_bounded(const u8 *p, const u8 *end)
+{
+    size_t avail = (p < end) ? (size_t)(end - p) : 0;
+    u64 w = 0;
+
+    if (avail >= 8) {
+        memcpy(&w, p, 8);
+        return w;
+    }
+    if (avail > 0)
+        memcpy(&w, p, avail);
+    return w;
+}
+
+// Bounds-checked tANS-11 decoder. in_len is the byte length of the compressed
+// stream (excluding any caller-provided trailing slack). Returns 0 or negative errno.
+static int xt_decomp(const u8 *in, size_t in_len, size_t N, u8 *out)
 {
     u16 norm[256] = {0};
+    u8 seen[256] = {0};
     u16 ns;
-    size_t pos = 2;
+    u32 norm_sum = 0;
+    size_t pos = 2, rem, used = 0;
     u8 *ts = 0;
     u32 *tbl = 0, *nsub = 0;
     u32 p = 0;
-    const u8 *hdrb, *lenb, *cur, *ptrs[8];
+    const u8 *hdrb, *lenb, *cur, *ptrs[8], *ends[8];
     u32 st[8], bp[8];
     size_t ln, step = 0;
     int s, l, ret = -22; // -EINVAL
 
+    if (!in || !out || (N % 8) != 0 || in_len < 2)
+        return -22;
     if (in[0] == 0xFF) {
-        memset(out, in[1], N);
+        if (N > 0)
+            memset(out, in[1], N);
         return 0;
     }
+    if (in[0] != 0x01)
+        return -22;
+    if (N == 0)
+        return 0;
+
     ns = (u16)in[1] + 1;
+    if ((size_t)ns * 3 > in_len - pos)
+        return -22;
     for (u16 k = 0; k < ns; k++) {
         u8 sym = in[pos++];
-        norm[sym] = (u16)in[pos] | ((u16)in[pos + 1] << 8);
+        u16 f = (u16)in[pos] | ((u16)in[pos + 1] << 8);
         pos += 2;
+        if (seen[sym] || f == 0 || f > XT_L)
+            return -22;
+        seen[sym] = 1;
+        norm[sym] = f;
+        norm_sum += f;
+    }
+    if (norm_sum != XT_L)
+        return -22;
+    if (in_len - pos < 48)
+        return -22;
+
+    hdrb = in + pos;
+    lenb = in + pos + 16;
+    cur = in + pos + 48;
+    rem = in_len - (pos + 48);
+    for (l = 0; l < 8; l++) {
+        u16 hv;
+        u32 lv;
+
+        memcpy(&hv, hdrb + 2 * l, 2);
+        memcpy(&lv, lenb + 4 * l, 4);
+        if ((size_t)lv > rem - used)
+            return -22;
+        ptrs[l] = cur + used;
+        used += (size_t)lv;
+        ends[l] = cur + used;
+        st[l] = hv & 0x7FF;
+        bp[l] = (hv >> 11) & 7;
     }
 
     ts = XT_ALLOC(XT_L);
@@ -266,29 +343,17 @@ static int xt_decomp(const u8 *in, size_t N, u8 *out)
         tbl[i] = (((sub << nb) - XT_L) << 20) | (nb << 16) | sym;
     }
 
-    hdrb = in + pos;
-    lenb = in + pos + 16;
-    cur = in + pos + 48;
-    for (l = 0; l < 8; l++) {
-        u16 hv;
-        u32 lv;
-
-        memcpy(&hv, hdrb + 2 * l, 2);
-        memcpy(&lv, lenb + 4 * l, 4);
-        ptrs[l] = cur;
-        cur += lv;
-        st[l] = hv & 0x7FF;
-        bp[l] = (hv >> 11) & 7;
-    }
-
     ln = N / 8;
     while (step + 5 <= ln) {
-        u64 w0, w1, w2, w3, w4, w5, w6, w7;
+        u64 w0 = xt_load8_bounded(ptrs[0], ends[0]);
+        u64 w1 = xt_load8_bounded(ptrs[1], ends[1]);
+        u64 w2 = xt_load8_bounded(ptrs[2], ends[2]);
+        u64 w3 = xt_load8_bounded(ptrs[3], ends[3]);
+        u64 w4 = xt_load8_bounded(ptrs[4], ends[4]);
+        u64 w5 = xt_load8_bounded(ptrs[5], ends[5]);
+        u64 w6 = xt_load8_bounded(ptrs[6], ends[6]);
+        u64 w7 = xt_load8_bounded(ptrs[7], ends[7]);
 
-        memcpy(&w0, ptrs[0], 8); memcpy(&w1, ptrs[1], 8);
-        memcpy(&w2, ptrs[2], 8); memcpy(&w3, ptrs[3], 8);
-        memcpy(&w4, ptrs[4], 8); memcpy(&w5, ptrs[5], 8);
-        memcpy(&w6, ptrs[6], 8); memcpy(&w7, ptrs[7], 8);
         for (int k = 0; k < 5; k++) {
             u32 e0 = tbl[st[0]], e1 = tbl[st[1]], e2 = tbl[st[2]], e3 = tbl[st[3]];
             u32 e4 = tbl[st[4]], e5 = tbl[st[5]], e6 = tbl[st[6]], e7 = tbl[st[7]];
@@ -297,7 +362,7 @@ static int xt_decomp(const u8 *in, size_t N, u8 *out)
             u32 n0 = (e0 >> 16) & 0xF, n1 = (e1 >> 16) & 0xF, n2 = (e2 >> 16) & 0xF, n3 = (e3 >> 16) & 0xF;
             u32 n4 = (e4 >> 16) & 0xF, n5 = (e5 >> 16) & 0xF, n6 = (e6 >> 16) & 0xF, n7 = (e7 >> 16) & 0xF;
 
-            memcpy(out + (step + k) * 8, &pk, 8);
+            memcpy(out + (step + (size_t)k) * 8, &pk, 8);
             st[0] = (e0 >> 20) + (u32)xt_bzhi(w0 >> bp[0], n0); bp[0] += n0;
             st[1] = (e1 >> 20) + (u32)xt_bzhi(w1 >> bp[1], n1); bp[1] += n1;
             st[2] = (e2 >> 20) + (u32)xt_bzhi(w2 >> bp[2], n2); bp[2] += n2;
@@ -308,7 +373,10 @@ static int xt_decomp(const u8 *in, size_t N, u8 *out)
             st[7] = (e7 >> 20) + (u32)xt_bzhi(w7 >> bp[7], n7); bp[7] += n7;
         }
         for (l = 0; l < 8; l++) {
-            ptrs[l] += (bp[l] >> 3);
+            u32 adv = bp[l] >> 3;
+            if ((size_t)adv > (size_t)(ends[l] - ptrs[l]))
+                goto out;
+            ptrs[l] += adv;
             bp[l] &= 7;
         }
         step += 5;
@@ -317,7 +385,7 @@ static int xt_decomp(const u8 *in, size_t N, u8 *out)
         u64 ws[8];
 
         for (l = 0; l < 8; l++)
-            memcpy(&ws[l], ptrs[l], 8);
+            ws[l] = xt_load8_bounded(ptrs[l], ends[l]);
         while (step < ln) {
             u64 pk = 0;
 
@@ -332,6 +400,17 @@ static int xt_decomp(const u8 *in, size_t N, u8 *out)
             memcpy(out + step * 8, &pk, 8);
             step++;
         }
+        for (l = 0; l < 8; l++) {
+            u32 adv = bp[l] >> 3;
+            if ((size_t)adv > (size_t)(ends[l] - ptrs[l]))
+                goto out;
+            ptrs[l] += adv;
+            bp[l] &= 7;
+        }
+    }
+    for (l = 0; l < 8; l++) {
+        if (ptrs[l] > ends[l] || (ptrs[l] == ends[l] && bp[l] > 0))
+            goto out;
     }
     ret = 0;
 

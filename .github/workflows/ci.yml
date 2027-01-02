@@ -8,12 +8,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and run the shared-codec proof (same xt_tans.h as the module)
         run: |
-          gcc -O3 -Wall -Wextra xt_tans_test.c -o xt_tans_test
-          ./xt_tans_test
+          gcc -O3 -Wall -Wextra -Werror xt_tans_test.c -o /tmp/xt_tans_test
+          /tmp/xt_tans_test
+          gcc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer xt_tans_test.c -o /tmp/xt_tans_test_san
+          /tmp/xt_tans_test_san
       - name: Build and run the standalone compressor
         run: |
-          gcc -O3 -march=native -mbmi2 -Wall -Wextra xp_zcomp.c -o xp_zcomp
-          ./xp_zcomp
+          gcc -O3 -march=native -mbmi2 -Wall -Wextra xp_zcomp.c -o /tmp/xp_zcomp
+          /tmp/xp_zcomp
 
   kernel-module:
     runs-on: ubuntu-latest

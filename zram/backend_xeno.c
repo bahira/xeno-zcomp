@@ -114,7 +114,7 @@ static int xeno_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 	pad = ((size_t)n + 7) & ~(size_t)7;
 	memcpy(xc->pad, req->src + XENO_HDR, clen);
 	memset(xc->pad + clen, 0, 8);
-	if (xt_decomp(xc->pad, pad, xc->out) != 0)
+	if (xt_decomp(xc->pad, clen, pad, xc->out) != 0)
 		return -EINVAL;
 	memcpy(req->dst, xc->out, n);
 	req->dst_len = n;
